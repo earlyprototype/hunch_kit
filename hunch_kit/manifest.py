@@ -15,13 +15,15 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from uuid import uuid4
 
 import yaml
 from filelock import FileLock, Timeout
 
 from ._file_permissions import prepare_replacement
+
+from ._local_files import local_files
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +203,7 @@ def mark_run_failed(directory: Path) -> None:
 
 @dataclass
 class Manifest:
-    """Experiment manifest — one per experiment directory."""
+    """Experiment manifest, one per experiment directory."""
 
     # Identity
     id: str = ""
@@ -297,6 +299,10 @@ class Manifest:
         return manifest
 
     @classmethod
+    def from_stream(cls, stream: TextIO) -> Manifest:
+        return cls._from_dict(yaml.safe_load(stream) or {})
+
+    @classmethod
     def _from_dict(cls, data: dict[str, Any]) -> Manifest:
         known_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in known_fields}
@@ -337,24 +343,49 @@ class Manifest:
 
 
 def find_experiments(root: Path) -> list[Path]:
-    """Find all experiment directories under *root* that contain a manifest."""
+    """Find all experiment directories under *root* that contain a manifest.
+
+    The experiments directory itself may be a trusted link set up by
+    the user. Each manifest must resolve inside the resolved
+    experiments directory, so child links that escape are skipped.
+    """
     root = Path(root)
+    try:
+        resolved_root = root.resolve()
+    except OSError:
+        return []
     if not root.is_dir():
         return []
-    return sorted(
-        p.parent
-        for p in root.rglob(MANIFEST_FILENAME)
-        if p.is_file()
-    )
+    try:
+        candidates = list(root.rglob(MANIFEST_FILENAME))
+    except OSError:
+        return []
+    found = []
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            if not path.resolve().is_relative_to(resolved_root):
+                continue
+        except OSError:
+            continue
+        found.append(path.parent)
+    return sorted(found)
 
 
-def load_all_manifests(root: Path) -> list[Manifest]:
-    """Load every manifest found under *root*."""
-    return [Manifest.load(d) for d in find_experiments(root)]
+def load_all_manifests(root: Path, *, local_only: bool = False) -> list[Manifest]:
+    """Load campaign manifests. Read only verified, unlinked files for an export."""
+    if not local_only:
+        return [Manifest.load(directory) for directory in find_experiments(root)]
+    manifests = {
+        path.parent: Manifest.from_stream(stream)
+        for path, stream in local_files(root, MANIFEST_FILENAME, recursive=True)
+    }
+    return [manifests[directory] for directory in sorted(manifests)]
 
 
 def build_lineage(manifests: list[Manifest]) -> dict[str, list[str]]:
-    """Build a parent -> children mapping from a list of manifests."""
+    """Build a parent to children mapping from a list of manifests."""
     tree: dict[str, list[str]] = {}
     for m in manifests:
         tree.setdefault(m.id, [])
