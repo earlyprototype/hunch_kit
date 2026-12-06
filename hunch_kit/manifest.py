@@ -27,7 +27,7 @@ REQUIRED_FIELDS = ("id", "hypothesis", "variable_changed", "variable_value")
 
 @dataclass
 class Manifest:
-    """Experiment manifest — one per experiment directory."""
+    """Experiment manifest, one per experiment directory."""
 
     # Identity
     id: str = ""
@@ -160,15 +160,34 @@ class Manifest:
 
 
 def find_experiments(root: Path) -> list[Path]:
-    """Find all experiment directories under *root* that contain a manifest."""
+    """Find all experiment directories under *root* that contain a manifest.
+
+    The experiments directory itself may be a trusted link set up by
+    the user. Each manifest must resolve inside the resolved
+    experiments directory, so child links that escape are skipped.
+    """
     root = Path(root)
-    campaign = root.parent.resolve()
-    if not root.resolve().is_relative_to(campaign) or not root.is_dir():
+    try:
+        resolved_root = root.resolve()
+    except OSError:
         return []
-    return sorted(
-        path.parent for path in root.rglob(MANIFEST_FILENAME)
-        if path.resolve().is_relative_to(campaign) and path.is_file()
-    )
+    if not root.is_dir():
+        return []
+    try:
+        candidates = list(root.rglob(MANIFEST_FILENAME))
+    except OSError:
+        return []
+    found = []
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            if not path.resolve().is_relative_to(resolved_root):
+                continue
+        except OSError:
+            continue
+        found.append(path.parent)
+    return sorted(found)
 
 
 def load_all_manifests(root: Path, *, local_only: bool = False) -> list[Manifest]:
@@ -183,7 +202,7 @@ def load_all_manifests(root: Path, *, local_only: bool = False) -> list[Manifest
 
 
 def build_lineage(manifests: list[Manifest]) -> dict[str, list[str]]:
-    """Build a parent -> children mapping from a list of manifests."""
+    """Build a parent to children mapping from a list of manifests."""
     tree: dict[str, list[str]] = {}
     for m in manifests:
         tree.setdefault(m.id, [])

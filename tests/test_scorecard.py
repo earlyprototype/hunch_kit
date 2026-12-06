@@ -247,7 +247,7 @@ def deny_read(monkeypatch, locked: Path):
         if path == locked:
             attempts.append(path)
             if os.name != "nt":
-                raise PermissionError("rubric is locked")
+                raise PermissionError("file is locked")
         return open_entry(path, parent_fd, directory)
 
     with ExitStack() as stack:
@@ -581,4 +581,82 @@ def test_existing_commands_find_experiments_linked_within_campaign(tmp_path: Pat
     result = CliRunner().invoke(cli, ["--root", str(tmp_path), command])
     assert result.exit_code == 0, result.output
     assert "linked_baseline" in result.output
-    assert "No experiments found." in export(tmp_path)
+    assert "linked_baseline" in export(tmp_path)
+
+
+def test_locked_nested_marker_fails_before_scores(tmp_path: Path, monkeypatch) -> None:
+    campaign = tmp_path / "campaign"
+    ProjectConfig(name="outer").save(campaign)
+    Manifest(id="outer_exp", human_scores={"clarity": 1}).save(campaign / "experiments" / "outer_exp")
+    nested = campaign / "nested"
+    marker = ProjectConfig(name="inner").save(nested)
+    Manifest(id="inner_exp", human_scores={"clarity": 2}).save(nested / "experiments" / "inner_exp")
+    start = nested / "work"
+    start.mkdir(parents=True)
+    monkeypatch.chdir(start)
+    with deny_read(monkeypatch, marker):
+        result = CliRunner().invoke(cli, ["scorecard"])
+    assert result.exit_code != 0
+    assert "# Campaign scorecard" not in result.output
+    assert "permission denied or file locked" in result.output.lower()
+    assert "outer_exp" not in result.output
+    assert "inner_exp" not in result.output
+
+
+def test_skipped_link_blocks_declared_name_fallback(tmp_path: Path) -> None:
+    campaign = tmp_path / "campaign"
+    rubrics = campaign / "rubrics"
+    rubrics.mkdir(parents=True)
+    target = Rubric("Locked", dimensions=[Dimension("clarity")]).save(tmp_path / "other")
+    link = rubrics / "locked.yaml"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Creating file symlinks requires Windows symlink privileges")
+        raise
+    (rubrics / "alternate.yaml").write_bytes(target.read_bytes())
+    exp_dir = campaign / "experiments"
+    Manifest(id="baseline", rubric="Locked", human_scores={"clarity": 2}).save(exp_dir / "baseline")
+    Manifest(id="revision", baseline="baseline", rubric="Locked", human_scores={"clarity": 4}).save(
+        exp_dir / "revision"
+    )
+    report = export(campaign)
+    child = section(report, "revision")
+    assert "Rubric: `Locked` (unavailable)" in child
+    assert "| `clarity` | 2 | 4 | Incomparable rubrics |" in child
+
+
+@pytest.mark.parametrize("command", ["list", "lineage"])
+def test_top_experiments_link_outside_is_trusted_for_existing_commands(
+    tmp_path: Path, command: str
+) -> None:
+    campaign = tmp_path / "campaign"
+    campaign.mkdir()
+    outside = tmp_path / "shared" / "experiments"
+    Manifest(id="shared_exp").save(outside / "sample")
+    link_directory(campaign / "experiments", outside)
+    result = CliRunner().invoke(cli, ["--root", str(campaign), command])
+    assert result.exit_code == 0, result.output
+    assert "shared_exp" in result.output
+    assert "No experiments found." in export(campaign)
+
+
+def test_child_manifest_escape_is_skipped_by_existing_commands(tmp_path: Path) -> None:
+    campaign = tmp_path / "campaign"
+    experiments = campaign / "experiments"
+    Manifest(id="local").save(experiments / "local")
+    outside = Manifest(id="outside").save(tmp_path / "other")
+    link = experiments / "alias" / "experiment.yaml"
+    link.parent.mkdir()
+    try:
+        link.symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Creating file symlinks requires Windows symlink privileges")
+        raise
+    for command in ("list", "lineage"):
+        result = CliRunner().invoke(cli, ["--root", str(campaign), command])
+        assert result.exit_code == 0, result.output
+        assert "local" in result.output
+        assert "outside" not in result.output

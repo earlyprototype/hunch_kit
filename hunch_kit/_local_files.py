@@ -11,6 +11,9 @@ import stat
 from typing import TextIO
 
 
+_MISSING_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+
+
 def _open_entry(path: Path, parent_fd: int | None, directory: bool) -> int:
     if os.name == "nt":
         import _winapi
@@ -42,7 +45,7 @@ def _local_fd(path: Path, parent_fd: int | None, *, directory: bool) -> Iterator
     try:
         fd = _open_entry(path, parent_fd, directory)
     except OSError as exc:
-        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+        if exc.errno not in _MISSING_ERRNOS:
             raise
         yield None
         return
@@ -56,15 +59,33 @@ def _local_fd(path: Path, parent_fd: int | None, *, directory: bool) -> Iterator
 
 
 def is_local_file(path: Path) -> bool:
-    """Check a project marker without following its target."""
+    """Check a project marker without following its target.
+
+    Return False for a missing path or a link. Raise OSError when a
+    regular marker exists but cannot be opened for permission or
+    sharing lock reasons, so callers fail fast instead of falling
+    back to a parent campaign.
+    """
     try:
         if os.name != "nt":
-            return stat.S_ISREG(path.lstat().st_mode)
-        # Windows lstat can follow some kinds of reparse points.
-        with _local_fd(path, None, directory=False) as fd:
-            return fd is not None
-    except OSError:
-        return False
+            try:
+                status = path.lstat()
+            except OSError as exc:
+                if exc.errno in _MISSING_ERRNOS:
+                    return False
+                raise
+            if not stat.S_ISREG(status.st_mode):
+                return False
+            with _local_fd(path, None, directory=False) as fd:
+                return fd is not None
+        else:
+            # Windows lstat can follow some kinds of reparse points.
+            with _local_fd(path, None, directory=False) as fd:
+                return fd is not None
+    except OSError as exc:
+        if exc.errno in _MISSING_ERRNOS:
+            return False
+        raise
 
 
 @contextmanager
@@ -99,8 +120,46 @@ def local_text_file(path: Path, parent_fd: int) -> Iterator[TextIO | None]:
                 yield stream
 
 
+def _trusted_top_link_target(root: Path) -> Path | None:
+    """Follow a top lookup directory link that stays inside its parent.
+
+    Return the resolved target when root is a link to a location
+    inside its parent directory. Return None when root is a regular
+    directory, is missing, or points outside. Child entries remain
+    confined by handle checks after the follow.
+    """
+    try:
+        if root.is_symlink():
+            pass
+        elif os.name == "nt":
+            try:
+                with _local_fd(root, None, directory=True) as fd:
+                    if fd is not None:
+                        return None
+            except OSError as exc:
+                if exc.errno not in _MISSING_ERRNOS:
+                    raise
+                return None
+            if not os.path.lexists(root):
+                return None
+        else:
+            return None
+        target = root.resolve()
+        parent_resolved = root.parent.resolve()
+        if target.is_relative_to(parent_resolved):
+            return target
+        return None
+    except OSError:
+        return None
+
+
 def local_files(root: Path, pattern: str, *, recursive: bool = False) -> Iterator[tuple[Path, TextIO]]:
-    """Yield a path and its verified UTF-8 stream for the current iteration."""
+    """Yield a path and its verified UTF-8 stream for the current iteration.
+
+    The top lookup directory may itself be a trusted link to a
+    location inside its parent. Child entries remain confined to
+    regular files and directories with no links followed.
+    """
     def walk(directory: Path, parent_fd: int | None) -> Iterator[tuple[Path, TextIO]]:
         with _local_fd(directory, parent_fd, directory=True) as dir_fd:
             if dir_fd is None:
@@ -115,6 +174,9 @@ def local_files(root: Path, pattern: str, *, recursive: bool = False) -> Iterato
                     yield from walk(path, dir_fd)
 
     root = Path(root)
+    link_target = _trusted_top_link_target(root)
+    if link_target is not None:
+        root = link_target
     with _local_fd(root.parent, None, directory=True) as parent_fd:
         if parent_fd is not None:
             yield from walk(root, parent_fd)

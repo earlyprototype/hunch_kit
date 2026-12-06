@@ -168,7 +168,11 @@ def _candidate_paths(directory: Path, fd: int, local_only: bool) -> list[Path]:
         if not path.match("*.yaml"):
             continue
         try:
-            if not entry.is_file(follow_symlinks=False) and (local_only or not entry.is_symlink()):
+            # Retain links in the list so a filename or stem match keeps
+            # its precedence. Opening verifies the type and a local-only
+            # read returns None for a link, which blocks a declared name
+            # fallback to another file.
+            if not entry.is_file(follow_symlinks=False) and not entry.is_symlink():
                 continue
         except OSError:
             # Retain the filename's precedence. Opening it will verify its type.
@@ -181,7 +185,9 @@ def load_rubric_by_name(rubric_dir: Path, name: str, *, local_only: bool = False
     """Prefer a filename or stem over a unique declared name.
 
     Evaluation accepts links to verified targets inside the campaign.
-    A local-only lookup excludes links throughout the rubric path.
+    A local-only lookup excludes link contents throughout the rubric
+    path but retains link filenames for precedence, so a skipped link
+    blocks a declared name fallback to another file.
     """
     if not isinstance(name, str) or not name.strip() or name in (".", ".."):
         return None

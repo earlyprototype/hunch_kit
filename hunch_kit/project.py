@@ -73,7 +73,9 @@ class ProjectConfig:
 def find_project_root(start: Path | None = None, *, local_only: bool = False) -> Path | None:
     """Walk upward from *start* (or cwd) until ``hunch_project.yaml`` is found.
 
-    A local-only search skips linked markers. Returns ``None`` if not found.
+    A local-only search skips linked markers and returns None when no
+    marker is found. It raises OSError when a regular marker exists
+    but cannot be opened for permission or sharing lock reasons.
     """
     current = Path(start or Path.cwd()).resolve()
     is_marker = is_local_file if local_only else Path.is_file
