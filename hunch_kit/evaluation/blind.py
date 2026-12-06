@@ -48,7 +48,8 @@ def _decode_pixels(raw: bytes) -> tuple[Image.Image, PngImagePlugin.PngInfo]:
                 pixels = gray.point(lambda sample: (sample + 128) * (1 / 257)).convert("RGBA")
                 if "transparency" in image.info:
                     transparent = image.info["transparency"]
-                    alpha = bytes(0 if v == transparent else 255 for v in gray.getdata())
+                    samples = gray.get_flattened_data() if hasattr(gray, "get_flattened_data") else gray.getdata()
+                    alpha = bytes(0 if v == transparent else 255 for v in samples)
                     pixels.putalpha(Image.frombytes("L", gray.size, alpha))
             else:
                 pixels = oriented.convert("RGBA")
@@ -62,6 +63,7 @@ def _decode_pixels(raw: bytes) -> tuple[Image.Image, PngImagePlugin.PngInfo]:
                     color = pixels.convert("RGB")
                 srgb = ImageCms.profileToProfile(
                     color, BytesIO(profile), ImageCms.createProfile("sRGB"), outputMode="RGB",
+                    renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
                 )
                 srgb.putalpha(pixels.getchannel("A"))
                 pixels = srgb
